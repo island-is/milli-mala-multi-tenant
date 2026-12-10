@@ -1,17 +1,18 @@
 name: Build and Deploy
 
+# Deploys are manual only: merge to main, make sure any new or changed
+# secrets are in Parameter Store, then run this workflow on main.
+# To roll back or restart with fresh secrets, set image_tag to an existing SHA.
 on:
   workflow_dispatch:
     inputs:
       image_tag:
         description: 'Deploy specific image tag (skip build)'
         required: false
-  pull_request:
-    types: [closed]
-    branches: [main]
-  push:
-    tags:
-      - 'v*'
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
 
 env:
   DOCKER_REGISTRY: 821090935708.dkr.ecr.eu-west-1.amazonaws.com
@@ -22,7 +23,7 @@ env:
 
 jobs:
   build-and-deploy:
-    if: github.event.pull_request.merged == true || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main'
     runs-on: arc-shared
     permissions:
       id-token: write
@@ -43,9 +44,6 @@ jobs:
           if [[ -n "${{ github.event.inputs.image_tag }}" ]]; then
             echo "tag=${{ github.event.inputs.image_tag }}" >> $GITHUB_OUTPUT
             echo "skip_build=true" >> $GITHUB_OUTPUT
-          elif [[ $GITHUB_REF == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-            echo "skip_build=false" >> $GITHUB_OUTPUT
           else
             echo "tag=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
             echo "skip_build=false" >> $GITHUB_OUTPUT
