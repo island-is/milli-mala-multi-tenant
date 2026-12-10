@@ -20,6 +20,7 @@ env:
   AWS_REGION: eu-west-1
   ECS_CLUSTER: tooling-prod
   ECS_SERVICE: prod-milli-mala-multi-tenant
+  SSM_PATH: /milli-mala
 
 jobs:
   build-and-deploy:
@@ -63,13 +64,40 @@ jobs:
 
       - name: Deploy to ECS
         run: |
+          set -euo pipefail
+
           TASK_DEF=$(aws ecs describe-task-definition \
             --task-definition $ECS_SERVICE \
             --query 'taskDefinition' \
             --output json)
 
-          echo "$TASK_DEF" | jq --arg TAG "${{ steps.meta.outputs.tag }}" '
+          # Build the container's secrets list from every parameter under
+          # $SSM_PATH, so new Parameter Store entries are picked up on deploy
+          # without editing the task definition by hand. Names only; values
+          # are never read here (ECS fetches them when the task starts).
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          SECRETS=$(aws ssm describe-parameters \
+            --parameter-filters "Key=Path,Values=$SSM_PATH" \
+            --query 'Parameters[].Name' \
+            --output json \
+            | jq --arg ARN "arn:aws:ssm:$AWS_REGION:$ACCOUNT_ID:parameter" \
+                '[.[] | {name: (split("/") | last), valueFrom: ($ARN + .)}] | sort_by(.name)')
+
+          if [[ $(echo "$SECRETS" | jq length) -eq 0 ]]; then
+            echo "::error::No parameters found under $SSM_PATH, refusing to deploy without secrets"
+            exit 1
+          fi
+
+          echo "Secrets added since last revision:"
+          jq -rn --argjson old "$(echo "$TASK_DEF" | jq '[.containerDefinitions[0].secrets[]?.name]')" \
+                 --argjson new "$(echo "$SECRETS" | jq '[.[].name]')" '($new - $old)[] // empty' | sed 's/^/  + /'
+          echo "Secrets removed since last revision:"
+          jq -rn --argjson old "$(echo "$TASK_DEF" | jq '[.containerDefinitions[0].secrets[]?.name]')" \
+                 --argjson new "$(echo "$SECRETS" | jq '[.[].name]')" '($old - $new)[] // empty' | sed 's/^/  - /'
+
+          echo "$TASK_DEF" | jq --arg TAG "${{ steps.meta.outputs.tag }}" --argjson SECRETS "$SECRETS" '
             .containerDefinitions[0].image = (.containerDefinitions[0].image | split(":")[0] + ":" + $TAG) |
+            .containerDefinitions[0].secrets = $SECRETS |
             del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .placementConstraints, .compatibilities, .registeredAt, .registeredBy, .enableFaultInjection)
           ' > /tmp/new-task-def.json
 
